@@ -2,6 +2,8 @@
 *.pdb
 *.bak
 *_preview*.png
+AssemblyInfo.g.cs
+/dist
 bin/
 obj/
 .vs/

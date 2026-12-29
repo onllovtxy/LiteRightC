@@ -52,12 +52,17 @@ fn build_svg(action: QuickAction, dark: bool, danger_hover: bool) -> String {
     };
 
     match action {
-        // User-provided Paste SVG (hollow interior, matched to Lucide stroke tone)
+        // Hollow Paste icon redrawn on Lucide's exact 24x24 / stroke-width=2 grid
         QuickAction::Paste => {
             format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <path d="M750.3 961.7H173.7c-42.5 0-77.1-34.6-77.1-77.1V240.9c0-42.5 34.6-77.1 77.1-77.1h576.6c42.5 0 77.1 34.6 77.1 77.1v643.7c0 42.5-34.6 77.1-77.1 77.1zM173.7 210.8c-16.6 0-30.2 13.5-30.2 30.2v643.7c0 16.6 13.5 30.2 30.2 30.2h576.6c16.6 0 30.2-13.5 30.2-30.2V240.9c0-16.6-13.5-30.2-30.2-30.2H173.7z" fill="{stroke}"/>
-  <path d="M850.9 861.2v-46.9c5.1 0 10-1.2 14.5-3.7l22.6 41.2c-11.4 6.1-24.2 9.4-37.1 9.4zM927.7 790.9l-46.8-4c0.1-0.9 0.1-1.9 0.1-2.8v-47.7h47v47.7c0 2.3-0.1 4.5-0.3 6.8z m0.3-107.2h-46.9v-52.6H928v52.6z m0-105.1h-46.9V526H928v52.6z m0-105.1h-46.9v-52.6H928v52.6z m0-105.1h-46.9v-52.6H928v52.6z m0-105.2h-46.9v-52.6H928v52.6z m0-105.1h-46.9v-17.7c0-6.7-2.1-13-6.1-18.2l37.4-28.4c10.3 13.5 15.7 29.6 15.7 46.6v17.7z m-656.4-47.8l-4-46.8c2.2-0.2 4.4-0.3 6.7-0.3h47.9v46.9h-47.9c-1 0.1-1.9 0.1-2.7 0.2z m576.2-0.1h-52.6V63.3h52.6v46.9z m-105.1 0h-52.6V63.3h52.6v46.9z m-105.2 0H585V63.3h52.6v46.9z m-105.1 0h-52.6V63.3h52.6v46.9z m-105.1 0h-52.6V63.3h52.6v46.9zM244.1 140.4h-46.9c0-12.9 3.3-25.7 9.4-37l41.2 22.5c-2.5 4.5-3.7 9.3-3.7 14.5z" fill="{stroke}"/>
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="{stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="6.5" width="14" height="14.5" rx="2"/>
+  <path d="M7 3.5a2 2 0 0 1 1.5-.5" />
+  <path d="M11.8 3h1.4" />
+  <path d="M16.5 3h2.5a2 2 0 0 1 2 2" />
+  <path d="M21 8.4v1.5" />
+  <path d="M21 13.2v1.5" />
+  <path d="M20.5 17.6a2 2 0 0 1-1.5.6" />
 </svg>"##
             )
         }

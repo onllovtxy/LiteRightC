@@ -17,7 +17,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-Get-Process -Name "LiteRightC" -ErrorAction SilentlyContinue | Stop-Process -Force
+# Only stop LiteRightC if running from this project directory (never kill user's installed copy)
+Get-Process -Name "LiteRightC" -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)
+} | Stop-Process -Force
 Start-Sleep -Milliseconds 150
 
 Push-Location $dir

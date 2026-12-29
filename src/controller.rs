@@ -60,7 +60,6 @@ struct DragSession {
     sent_since_cal: i32,
     last_send_at: Option<Instant>,
     last_cal_req_at: Option<Instant>,
-    last_visual_center: i32,
 }
 
 pub struct Controller {
@@ -349,7 +348,9 @@ impl Controller {
         let start_center = divider.center;
         let step_px = (divider.span_size as f64 * 0.05).max(18.0);
 
-        self.sash.show_for_divider(wt_hwnd, divider.clone(), true);
+        // Hide the extra overlay bar during drag so only Windows Terminal's own real pane border is visible
+        // (avoids duplicate blue lines while WT snaps to its 5% grid)
+        self.hide_sash();
 
         unsafe {
             if GetForegroundWindow() != wt_hwnd {
@@ -384,7 +385,6 @@ impl Controller {
             sent_since_cal: 0,
             last_send_at: None,
             last_cal_req_at: None,
-            last_visual_center: start_center,
         });
 
         // 16ms (~60fps) lightweight timer — ZERO UIA COM calls on this thread!
@@ -415,20 +415,13 @@ impl Controller {
         }
 
         let now = Instant::now();
-        let mut visual_to_move: Option<i32> = None;
         let mut cal_request: Option<(isize, u64)> = None;
 
         if let Some(sess) = self.drag_session.as_mut() {
             let raw_coord = if sess.divider.is_vertical { pt.x } else { pt.y };
             let clamped = raw_coord.clamp(sess.divider.min_bound, sess.divider.max_bound);
 
-            // 1. Move the blue guide bar smoothly 1:1 with the cursor at 60fps (instant visual feedback!)
-            if clamped != sess.last_visual_center {
-                sess.last_visual_center = clamped;
-                visual_to_move = Some(clamped);
-            }
-
-            // 2. Dispatch resize steps purely via math (zero blocking UIA!) once focus is ready
+            // Dispatch resize steps purely via math (zero blocking UIA!) once focus is ready
             if sess.focused {
                 let can_send = sess
                     .last_send_at
@@ -479,7 +472,7 @@ impl Controller {
                     }
                 }
 
-                // 3. Periodically ask background worker to recalibrate actual WT border (non-blocking)
+                // Periodically ask background worker to recalibrate actual WT border (non-blocking)
                 if sess.sent_since_cal > 0 {
                     let cal_due = sess
                         .last_cal_req_at
@@ -497,9 +490,6 @@ impl Controller {
             }
         }
 
-        if let Some(center) = visual_to_move {
-            self.sash.move_to_center(center);
-        }
         if let Some((wt_raw, token)) = cal_request {
             self.worker.send(UiaRequest::CalibrateDrag {
                 wt_hwnd: wt_raw,
@@ -514,7 +504,6 @@ impl Controller {
         }
         self.is_dragging_sash = false;
         self.drag_session = None;
-        self.sash.set_dragging_visual(false);
         self.hide_sash();
         self.schedule_delayed_refreshes();
     }

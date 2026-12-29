@@ -3,8 +3,12 @@ use crate::uia::DividerInfo;
 use crate::win_util::{get_dpi_scale_at_point, update_layered_pixmap};
 use resvg::tiny_skia::{Paint, Pixmap, Rect as SkRect, Transform};
 use std::cell::RefCell;
+use std::mem::size_of;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_SIZENS, IDC_SIZEWE,
@@ -90,22 +94,45 @@ impl SashOverlay {
         let dark = is_dark_theme();
 
         let thickness = (10.0 * scale).round().max(10.0) as i32;
-        let corner_trim = (3.0 * scale).round().max(3.0) as i32;
+        let corner_trim = (2.0 * scale).round().max(2.0) as i32;
+
+        // Clamp strictly inside the monitor's work area so the sash NEVER draws over the Windows taskbar
+        let mut work_left = i32::MIN / 2;
+        let mut work_top = i32::MIN / 2;
+        let mut work_right = i32::MAX / 2;
+        let mut work_bottom = i32::MAX / 2;
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: mid_x, y: mid_y }, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_invalid() {
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    work_left = mi.rcWork.left;
+                    work_top = mi.rcWork.top;
+                    work_right = mi.rcWork.right;
+                    work_bottom = mi.rcWork.bottom;
+                }
+            }
+        }
 
         let (x, y, w, h) = if divider.is_vertical {
-            (
-                divider.center - thickness / 2,
-                divider.start + corner_trim,
-                thickness,
-                ((divider.end - divider.start) - corner_trim * 2).max(16),
-            )
+            let y1 = (divider.start + corner_trim).max(work_top);
+            let y2 = (divider.end - corner_trim).min(work_bottom);
+            if y2 <= y1 + 8 {
+                self.hide();
+                return;
+            }
+            (divider.center - thickness / 2, y1, thickness, y2 - y1)
         } else {
-            (
-                divider.start + corner_trim,
-                divider.center - thickness / 2,
-                ((divider.end - divider.start) - corner_trim * 2).max(16),
-                thickness,
-            )
+            let x1 = (divider.start + corner_trim).max(work_left);
+            let x2 = (divider.end - corner_trim).min(work_right);
+            if x2 <= x1 + 8 {
+                self.hide();
+                return;
+            }
+            (x1, divider.center - thickness / 2, x2 - x1, thickness)
         };
 
         let is_vertical = divider.is_vertical;
@@ -148,49 +175,6 @@ impl SashOverlay {
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE,
-            );
-        }
-    }
-
-    pub fn set_dragging_visual(&mut self, dragging: bool) {
-        if !self.visible || self.dragging == dragging {
-            return;
-        }
-        self.dragging = dragging;
-        let pm = render_sash_pixmap(
-            self.last_w,
-            self.last_h,
-            self.last_scale,
-            self.last_vertical,
-            self.last_dark,
-            dragging,
-        );
-        update_layered_pixmap(self.hwnd, None, &pm);
-    }
-
-    pub fn move_to_center(&mut self, center_phys: i32) {
-        let Some(ref d) = self.divider else { return };
-        let new_x = if d.is_vertical {
-            center_phys - self.last_w / 2
-        } else {
-            self.last_x
-        };
-        let new_y = if d.is_vertical {
-            self.last_y
-        } else {
-            center_phys - self.last_h / 2
-        };
-        self.last_x = new_x;
-        self.last_y = new_y;
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                new_x,
-                new_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
@@ -254,7 +238,7 @@ fn render_sash_pixmap(
         px[3] = 1;
     }
 
-    let opacity: u8 = if dragging { 242 } else { 145 };
+    let opacity: u8 = if dragging { 180 } else { 115 };
     let mut paint = Paint::default();
     if dark {
         paint.set_color_rgba8(0x89, 0xB4, 0xFA, opacity);
@@ -262,20 +246,19 @@ fn render_sash_pixmap(
         paint.set_color_rgba8(0x1E, 0x66, 0xF5, opacity);
     }
 
-    let bar_t = (2.5 * scale).round().max(2.0);
-    let pad = (2.0 * scale).round();
+    let bar_t = (2.0 * scale).round().max(2.0);
     let rect = if is_vertical {
         SkRect::from_xywh(
             ((pw as f32 - bar_t) * 0.5).floor(),
-            pad,
+            0.0,
             bar_t,
-            (ph as f32 - pad * 2.0).max(4.0),
+            ph as f32,
         )
     } else {
         SkRect::from_xywh(
-            pad,
+            0.0,
             ((ph as f32 - bar_t) * 0.5).floor(),
-            (pw as f32 - pad * 2.0).max(4.0),
+            pw as f32,
             bar_t,
         )
     };

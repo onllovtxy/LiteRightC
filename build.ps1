@@ -1,71 +1,42 @@
 param(
     [switch]$Run,
     [switch]$Package,
-    [string]$Version = "0.1.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$wpfDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF"
-$outExe = Join-Path $dir "LiteRightC.exe"
-$icoPath = Join-Path $dir "assets\LiteRightC.ico"
-$asmInfoPath = Join-Path $dir "AssemblyInfo.g.cs"
+$cargoToml = Join-Path $dir "Cargo.toml"
 
-if (-not (Test-Path $csc)) {
-    throw "csc.exe not found at $csc"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $tomlText = Get-Content -Path $cargoToml -Raw -Encoding UTF8
+    if ($tomlText -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        $Version = "0.1.0"
+    }
 }
 
 Get-Process -Name "LiteRightC" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 150
 
-$asmVersion = "$Version.0"
-$asmInfo = @"
-using System.Reflection;
-[assembly: AssemblyTitle("LiteRightC")]
-[assembly: AssemblyDescription("Lightweight single-row icon right-click menu & pane drag resizer for Windows Terminal")]
-[assembly: AssemblyProduct("LiteRightC")]
-[assembly: AssemblyVersion("$asmVersion")]
-[assembly: AssemblyFileVersion("$asmVersion")]
-"@
-Set-Content -Path $asmInfoPath -Value $asmInfo -Encoding UTF8
-
+Push-Location $dir
 try {
-    $argsList = @(
-        "/nologo",
-        "/target:winexe",
-        "/platform:x64",
-        "/optimize+",
-        "/utf8output",
-        "/win32manifest:$(Join-Path $dir 'app.manifest')"
-    )
-    if (Test-Path $icoPath) {
-        $argsList += "/win32icon:$icoPath"
-    }
-    $argsList += @(
-        "/out:$outExe",
-        "/r:System.dll",
-        "/r:System.Core.dll",
-        "/r:System.Drawing.dll",
-        "/r:System.Windows.Forms.dll",
-        "/r:System.Xaml.dll",
-        "/r:$wpfDir\WindowsBase.dll",
-        "/r:$wpfDir\PresentationCore.dll",
-        "/r:$wpfDir\PresentationFramework.dll",
-        (Join-Path $dir "LiteRightC.cs"),
-        $asmInfoPath
-    )
-
-    & $csc @argsList
+    & cargo build --release
     if ($LASTEXITCODE -ne 0) {
-        throw "Compilation failed with exit code $LASTEXITCODE"
+        throw "Cargo build failed with exit code $LASTEXITCODE"
     }
 }
 finally {
-    Remove-Item -Path $asmInfoPath -Force -ErrorAction SilentlyContinue
+    Pop-Location
 }
 
-Write-Host "Built successfully: $outExe (v$Version)"
+$outExe = Join-Path $dir "target\release\LiteRightC.exe"
+if (-not (Test-Path $outExe)) {
+    throw "Built executable not found at $outExe"
+}
+
+Write-Host "Built Rust release binary: $outExe (v$Version)"
 
 if ($Package) {
     $isccCandidates = @(

@@ -16,6 +16,11 @@ Copy-Item -Path $settingsPath -Destination $backupPath -Force
 
 $json = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $json.copyOnSelect = $true
+if ($null -eq $json.PSObject.Properties["disableAnimations"]) {
+    $json | Add-Member -NotePropertyName "disableAnimations" -NotePropertyValue $true
+} else {
+    $json.disableAnimations = $true
+}
 
 $desiredBindings = @(
     @{ id = "Terminal.PasteFromClipboard"; keys = "f13" },

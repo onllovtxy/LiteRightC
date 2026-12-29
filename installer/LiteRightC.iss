@@ -53,7 +53,7 @@ Name: "autostart"; Description: "开机自动启动 {#MyAppName}"; GroupDescript
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "启动与快捷方式:"; Flags: unchecked
 
 [Files]
-Source: "..\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\install-wt-settings.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -138,7 +138,7 @@ begin
     begin
       KillRunningApp('{#MyAppExeName}');
       if IsProcessRunning('{#MyAppExeName}') then
-        Result := '无法关闭正在运行的 {#MyAppName} 进程，请先在托盘手动退出后重试。';
+        Result := '无法关闭正在运行的 {#MyAppName} 进程，请在任务管理器中手动结束后重试。';
     end
     else
     begin

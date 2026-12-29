@@ -12,7 +12,6 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowV
 #[derive(Clone, Debug)]
 pub struct PaneInfo {
     pub rect: RECT,
-    pub has_focus: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -105,11 +104,7 @@ impl UiaClient {
                 {
                     continue;
                 }
-                let has_focus = el
-                    .CachedHasKeyboardFocus()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false);
-                snap.panes.push(PaneInfo { rect: r, has_focus });
+                snap.panes.push(PaneInfo { rect: r });
             }
         }
 
@@ -117,13 +112,17 @@ impl UiaClient {
         snap
     }
 
-    pub fn ensure_pane_focused(&self, wt_hwnd: HWND, pane: &PaneInfo) {
-        if wt_hwnd.0.is_null() || pane.has_focus {
-            return;
+    /// Ensures the pane at `pane.rect` has real live keyboard focus (never trusts stale cached `has_focus`).
+    /// Returns `true` if focus was already on this pane (no wait needed), `false` if focus was just switched.
+    pub fn ensure_pane_focused(&self, wt_hwnd: HWND, pane: &PaneInfo, allow_click_fallback: bool) -> bool {
+        if wt_hwnd.0.is_null() {
+            return true;
         }
 
-        let focused = unsafe {
-            let mut ok = false;
+        let mut already_focused = false;
+        let mut focus_requested = false;
+
+        unsafe {
             if let Ok(root) = self.automation.ElementFromHandle(wt_hwnd) {
                 if let Ok(arr) = root.FindAllBuildCache(
                     TreeScope_Descendants,
@@ -141,13 +140,10 @@ impl UiaClient {
                                         .CachedHasKeyboardFocus()
                                         .map(|b| b.as_bool())
                                         .unwrap_or(false);
-                                    if !already {
-                                        if el.SetFocus().is_ok() {
-                                            // SetFocus is async on XAML TermControl; trust success without warping cursor
-                                            ok = true;
-                                        }
-                                    } else {
-                                        ok = true;
+                                    if already {
+                                        already_focused = true;
+                                    } else if el.SetFocus().is_ok() {
+                                        focus_requested = true;
                                     }
                                     break;
                                 }
@@ -156,14 +152,19 @@ impl UiaClient {
                     }
                 }
             }
-            ok
-        };
+        }
 
-        if !focused {
+        if already_focused {
+            return true;
+        }
+
+        if !focus_requested && allow_click_fallback {
             let cx = pane.rect.left + (rect_width(&pane.rect) / 4).clamp(4, 16);
             let cy = pane.rect.top + (rect_height(&pane.rect) / 4).clamp(4, 16);
             click_and_restore(cx, cy);
         }
+
+        false
     }
 }
 

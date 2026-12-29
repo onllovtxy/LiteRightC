@@ -4,11 +4,11 @@ use crate::sash_window::SashOverlay;
 use crate::uia::{DividerInfo, PaneInfo, TerminalSnapshot, UiaClient};
 use crate::win_util::{
     VK_CLOSE_PANE, VK_PASTE, VK_RESIZE_DOWN, VK_RESIZE_LEFT, VK_RESIZE_RIGHT, VK_RESIZE_UP,
-    VK_SPLIT_DOWN, VK_SPLIT_RIGHT, get_dpi_scale_at_point, is_lbutton_down, is_own_window,
-    is_shift_held, is_windows_terminal, rect_contains, send_virtual_key,
+    VK_SPLIT_DOWN, VK_SPLIT_RIGHT, get_dpi_scale_at_point, is_own_window, is_shift_held,
+    is_windows_terminal, rect_contains, send_virtual_key,
 };
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,10 +47,16 @@ struct DragSession {
     active_pane: PaneInfo,
     alt_pane: PaneInfo,
     tried_alt: bool,
+    tried_click_focus: bool,
     last_div_pos: f64,
     step_px: f64,
+    last_move_dir: i32,
     stuck_dir: i32,
-    last_dispatch: Option<Instant>,
+    ready_at: Instant,
+    // Non-blocking pending resize tracking (so 4-pane ConPTY/XAML layouts have time to complete)
+    pending_send_at: Option<Instant>,
+    pending_pre_pos: f64,
+    pending_dir: i32,
 }
 
 pub struct Controller {
@@ -290,9 +296,7 @@ impl Controller {
 
         self.menu_target_wt = wt_hwnd;
         // Focus the clicked pane once now; our WS_EX_NOACTIVATE menu never steals focus from it
-        if !clicked_pane.has_focus {
-            self.uia.ensure_pane_focused(wt_hwnd, &clicked_pane);
-        }
+        self.uia.ensure_pane_focused(wt_hwnd, &clicked_pane, true);
 
         FloatingMenu::show_at(pt.x, pt.y);
     }
@@ -332,15 +336,25 @@ impl Controller {
     }
 
     fn begin_drag_session(&mut self, div_idx: usize) {
-        let Some(divider) = self.cached_snapshot.dividers.get(div_idx).cloned() else {
-            self.is_dragging_sash = false;
-            return;
-        };
         let wt_hwnd = self.cached_snapshot.hwnd;
         if wt_hwnd.0.is_null() {
             self.is_dragging_sash = false;
             return;
         }
+
+        // Grab a fresh UIA snapshot so pane rects & divider geometry are 100% up-to-date
+        let prev_div = self.cached_snapshot.dividers.get(div_idx).cloned();
+        let fresh = self.uia.inspect(wt_hwnd);
+        let divider = match prev_div {
+            Some(ref pd) => find_matching_divider(&fresh, pd, pd.center).or_else(|| fresh.dividers.get(div_idx).cloned()),
+            None => fresh.dividers.get(div_idx).cloned(),
+        };
+        self.cached_snapshot = fresh;
+
+        let Some(divider) = divider else {
+            self.is_dragging_sash = false;
+            return;
+        };
 
         FloatingMenu::hide();
 
@@ -362,7 +376,12 @@ impl Controller {
                 let _ = SetForegroundWindow(wt_hwnd);
             }
         }
-        self.uia.ensure_pane_focused(wt_hwnd, &active_pane);
+        let was_focused = self.uia.ensure_pane_focused(wt_hwnd, &active_pane, true);
+        let ready_at = if was_focused {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_millis(35)
+        };
 
         self.drag_session = Some(DragSession {
             divider,
@@ -370,10 +389,15 @@ impl Controller {
             active_pane,
             alt_pane,
             tried_alt: false,
+            tried_click_focus: false,
             last_div_pos,
             step_px,
+            last_move_dir: 0,
             stuck_dir: 0,
-            last_dispatch: None,
+            ready_at,
+            pending_send_at: None,
+            pending_pre_pos: last_div_pos,
+            pending_dir: 0,
         });
 
         unsafe {
@@ -389,24 +413,101 @@ impl Controller {
             return;
         }
 
-        if !is_lbutton_down() {
-            self.end_drag_session();
-            return;
+        // Note: Do NOT check GetAsyncKeyState(VK_LBUTTON) here — because WH_MOUSE_LL swallowed
+        // WM_LBUTTONDOWN, Windows does not mark VK_LBUTTON down in the async key state table.
+        // Physical WM_LBUTTONUP in WH_MOUSE_LL (and Esc / focus loss) terminates the drag cleanly.
+        let fg = unsafe { GetForegroundWindow() };
+        if let Some(ref s) = self.drag_session {
+            if fg != s.wt_hwnd && !is_own_window(fg) {
+                self.end_drag_session();
+                return;
+            }
         }
 
+        let now = Instant::now();
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
 
+        // Phase 1: If a resize keystroke is currently in flight, poll UIA asynchronously until WT applies it
+        let pending_info = self.drag_session.as_ref().and_then(|s| {
+            s.pending_send_at.map(|sent| {
+                (
+                    s.wt_hwnd,
+                    s.divider.clone(),
+                    s.pending_pre_pos,
+                    s.pending_dir,
+                    sent,
+                )
+            })
+        });
+
+        if let Some((wt_hwnd, prev_div, pre_pos, pending_dir, sent_at)) = pending_info {
+            let updated = self.uia.inspect(wt_hwnd);
+            if let Some(matched) =
+                find_matching_divider(&updated, &prev_div, pre_pos.round() as i32)
+            {
+                let moved = (matched.center as f64 - pre_pos).abs();
+                if moved >= 2.0 {
+                    if let Some(sess) = self.drag_session.as_mut() {
+                        if (10.0..=220.0).contains(&moved) {
+                            sess.step_px = sess.step_px * 0.4 + moved * 0.6;
+                        }
+                        sess.last_div_pos = matched.center as f64;
+                        sess.last_move_dir = pending_dir;
+                        sess.divider = matched.clone();
+                        sess.pending_send_at = None;
+                        sess.stuck_dir = 0;
+                    }
+                    self.sash.move_to_center(matched.center);
+                    self.cached_snapshot = updated;
+                    return;
+                }
+            }
+
+            // Give Windows Terminal up to 160ms to complete a multi-pane ConPTY/XAML resize
+            if sent_at.elapsed() < Duration::from_millis(160) {
+                return;
+            }
+
+            // Timed out without movement -> try stronger focus or alternate pane once before declaring limit
+            let recovery = self.drag_session.as_mut().map(|s| {
+                s.pending_send_at = None;
+                if !s.tried_click_focus {
+                    s.tried_click_focus = true;
+                    s.ready_at = now + Duration::from_millis(40);
+                    Some((s.active_pane.clone(), true))
+                } else if !s.tried_alt {
+                    s.tried_alt = true;
+                    std::mem::swap(&mut s.active_pane, &mut s.alt_pane);
+                    s.ready_at = now + Duration::from_millis(40);
+                    Some((s.active_pane.clone(), false))
+                } else {
+                    s.stuck_dir = pending_dir;
+                    None
+                }
+            });
+
+            if let Some(Some((pane, force_click))) = recovery {
+                if force_click {
+                    let cx = pane.rect.left + ((pane.rect.right - pane.rect.left) / 4).clamp(6, 20);
+                    let cy = pane.rect.top + ((pane.rect.bottom - pane.rect.top) / 4).clamp(6, 20);
+                    crate::win_util::click_and_restore(cx, cy);
+                } else {
+                    self.uia.ensure_pane_focused(wt_hwnd, &pane, true);
+                }
+            }
+            return;
+        }
+
+        // Phase 2: Ready to check cursor delta and dispatch next resize step
         let Some(sess) = self.drag_session.as_mut() else {
             return;
         };
 
-        if let Some(last) = sess.last_dispatch {
-            if last.elapsed().as_millis() < 35 {
-                return;
-            }
+        if now < sess.ready_at {
+            return;
         }
 
         let cursor_coord = if sess.divider.is_vertical {
@@ -433,12 +534,16 @@ impl Controller {
             sess.stuck_dir = 0;
         }
 
-        let threshold = (sess.step_px * 0.55).max(10.0);
+        // Hysteresis threshold: responsive (~36%) in current drag direction, anti-oscillation (~68%) to reverse
+        let ratio = if sess.last_move_dir != 0 && dir != sess.last_move_dir {
+            0.68
+        } else {
+            0.36
+        };
+        let threshold = (sess.step_px * ratio).max(10.0);
         if delta.abs() < threshold {
             return;
         }
-
-        sess.last_dispatch = Some(Instant::now());
 
         let vk = if sess.divider.is_vertical {
             if dir > 0 {
@@ -452,46 +557,11 @@ impl Controller {
             VK_RESIZE_UP
         };
 
+        sess.pending_send_at = Some(now);
+        sess.pending_pre_pos = sess.last_div_pos;
+        sess.pending_dir = dir;
+
         send_virtual_key(vk);
-
-        let wt_hwnd = sess.wt_hwnd;
-        let prev_div = sess.divider.clone();
-        let prev_pos = sess.last_div_pos;
-
-        let updated = self.uia.inspect(wt_hwnd);
-        if let Some(matched) = find_matching_divider(&updated, &prev_div, prev_pos.round() as i32) {
-            let moved = (matched.center as f64 - prev_pos).abs();
-            if moved >= 2.0 {
-                if let Some(sess) = self.drag_session.as_mut() {
-                    if (10.0..=180.0).contains(&moved) {
-                        sess.step_px = sess.step_px * 0.4 + moved * 0.6;
-                    }
-                    sess.last_div_pos = matched.center as f64;
-                    sess.divider.center = matched.center;
-                    sess.divider.first_pane = matched.first_pane.clone();
-                    sess.divider.second_pane = matched.second_pane.clone();
-                }
-                self.sash.move_to_center(matched.center);
-                self.cached_snapshot = updated;
-            } else {
-                let try_alt = self
-                    .drag_session
-                    .as_mut()
-                    .and_then(|s| {
-                        if !s.tried_alt {
-                            s.tried_alt = true;
-                            std::mem::swap(&mut s.active_pane, &mut s.alt_pane);
-                            Some(s.active_pane.clone())
-                        } else {
-                            s.stuck_dir = dir;
-                            None
-                        }
-                    });
-                if let Some(alt) = try_alt {
-                    self.uia.ensure_pane_focused(wt_hwnd, &alt);
-                }
-            }
-        }
     }
 
     fn end_drag_session(&mut self) {

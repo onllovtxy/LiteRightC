@@ -1,13 +1,22 @@
 use crate::win_util::{click_and_restore, rect_contains, rect_height, rect_width};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
     TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
     UIA_HasKeyboardFocusPropertyId, UIA_IsOffscreenPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsIconic, IsWindowVisible, PostMessageW,
+};
 
 #[derive(Clone, Debug)]
 pub struct PaneInfo {
@@ -21,6 +30,8 @@ pub struct DividerInfo {
     pub start: i32,
     pub end: i32,
     pub span_size: i32,
+    pub min_bound: i32,
+    pub max_bound: i32,
     pub first_pane: PaneInfo,
     pub second_pane: PaneInfo,
     pub first_has_outer_neighbor: bool,
@@ -29,19 +40,221 @@ pub struct DividerInfo {
 
 #[derive(Clone, Default)]
 pub struct TerminalSnapshot {
-    pub hwnd: HWND,
+    pub hwnd_raw: isize,
     pub panes: Vec<PaneInfo>,
     pub dividers: Vec<DividerInfo>,
 }
 
-pub struct UiaClient {
+impl TerminalSnapshot {
+    pub fn hwnd(&self) -> HWND {
+        HWND(self.hwnd_raw as *mut _)
+    }
+}
+
+pub enum UiaRequest {
+    Refresh {
+        wt_hwnd: isize,
+    },
+    PrepareMenu {
+        wt_hwnd: isize,
+        pt: POINT,
+    },
+    FocusForDrag {
+        wt_hwnd: isize,
+        pane: PaneInfo,
+        token: u64,
+        force_click: bool,
+    },
+    CalibrateDrag {
+        wt_hwnd: isize,
+        token: u64,
+    },
+    Shutdown,
+}
+
+pub enum UiaReply {
+    Refreshed(TerminalSnapshot),
+    MenuReady {
+        snap: TerminalSnapshot,
+        pt: POINT,
+        has_pane: bool,
+    },
+    DragFocused {
+        token: u64,
+    },
+    DragCalibrated {
+        token: u64,
+        snap: TerminalSnapshot,
+    },
+}
+
+/// Dedicated background STA thread for all cross-process UIA COM calls so the main UI / WH_MOUSE_LL
+/// thread NEVER blocks or stutters the mouse cursor while Windows Terminal is resizing panes.
+pub struct UiaWorker {
+    tx: mpsc::Sender<UiaRequest>,
+    replies: Arc<Mutex<VecDeque<UiaReply>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl UiaWorker {
+    pub fn spawn(notify_hwnd: HWND, notify_msg: u32) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<UiaRequest>();
+        let replies = Arc::new(Mutex::new(VecDeque::new()));
+        let replies_bg = Arc::clone(&replies);
+        let hwnd_raw = notify_hwnd.0 as isize;
+
+        let handle = thread::Builder::new()
+            .name("uia-worker".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+
+                let client = UiaClient::new();
+                let post_reply = |reply: UiaReply| {
+                    if let Ok(mut q) = replies_bg.lock() {
+                        q.push_back(reply);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            notify_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                };
+
+                while let Ok(first_req) = rx.recv() {
+                    // Coalesce queued Refresh / CalibrateDrag requests to avoid backlog
+                    let mut req = first_req;
+                    let mut pending_batch = Vec::new();
+                    while let Ok(next) = rx.try_recv() {
+                        match (&req, &next) {
+                            (UiaRequest::Refresh { .. }, UiaRequest::Refresh { .. }) => {
+                                req = next;
+                            }
+                            (
+                                UiaRequest::CalibrateDrag { .. },
+                                UiaRequest::CalibrateDrag { .. },
+                            ) => {
+                                req = next;
+                            }
+                            _ => pending_batch.push(next),
+                        }
+                    }
+
+                    let mut all = Vec::with_capacity(1 + pending_batch.len());
+                    all.push(req);
+                    all.extend(pending_batch);
+
+                    let mut stop = false;
+                    for item in all {
+                        match item {
+                            UiaRequest::Shutdown => {
+                                stop = true;
+                                break;
+                            }
+                            UiaRequest::Refresh { wt_hwnd } => {
+                                if let Some(ref uia) = client {
+                                    let snap = uia.inspect(HWND(wt_hwnd as *mut _));
+                                    post_reply(UiaReply::Refreshed(snap));
+                                }
+                            }
+                            UiaRequest::PrepareMenu { wt_hwnd, pt } => {
+                                if let Some(ref uia) = client {
+                                    let hwnd = HWND(wt_hwnd as *mut _);
+                                    let snap = uia.inspect(hwnd);
+                                    let clicked = snap
+                                        .panes
+                                        .iter()
+                                        .find(|p| rect_contains(&p.rect, pt.x, pt.y))
+                                        .cloned();
+                                    let has_pane = if let Some(ref pane) = clicked {
+                                        let _ = uia.ensure_pane_focused(hwnd, pane, false);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    post_reply(UiaReply::MenuReady { snap, pt, has_pane });
+                                }
+                            }
+                            UiaRequest::FocusForDrag {
+                                wt_hwnd,
+                                pane,
+                                token,
+                                force_click,
+                            } => {
+                                if let Some(ref uia) = client {
+                                    let hwnd = HWND(wt_hwnd as *mut _);
+                                    let already = uia.ensure_pane_focused(hwnd, &pane, force_click);
+                                    if !already {
+                                        thread::sleep(Duration::from_millis(25));
+                                    }
+                                }
+                                post_reply(UiaReply::DragFocused { token });
+                            }
+                            UiaRequest::CalibrateDrag { wt_hwnd, token } => {
+                                if let Some(ref uia) = client {
+                                    let snap = uia.inspect(HWND(wt_hwnd as *mut _));
+                                    post_reply(UiaReply::DragCalibrated { token, snap });
+                                }
+                            }
+                        }
+                    }
+
+                    if stop {
+                        break;
+                    }
+                }
+
+                drop(client);
+                unsafe {
+                    CoUninitialize();
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            tx,
+            replies,
+            join: Some(handle),
+        })
+    }
+
+    pub fn send(&self, req: UiaRequest) {
+        let _ = self.tx.send(req);
+    }
+
+    pub fn drain_replies(&self) -> Vec<UiaReply> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.replies.lock() {
+            while let Some(r) = q.pop_front() {
+                out.push(r);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for UiaWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(UiaRequest::Shutdown);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct UiaClient {
     automation: IUIAutomation,
     term_cond: IUIAutomationCondition,
     cache_req: IUIAutomationCacheRequest,
 }
 
 impl UiaClient {
-    pub fn new() -> Option<Self> {
+    fn new() -> Option<Self> {
         unsafe {
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -61,9 +274,9 @@ impl UiaClient {
         }
     }
 
-    pub fn inspect(&self, wt_hwnd: HWND) -> TerminalSnapshot {
+    fn inspect(&self, wt_hwnd: HWND) -> TerminalSnapshot {
         let mut snap = TerminalSnapshot {
-            hwnd: wt_hwnd,
+            hwnd_raw: wt_hwnd.0 as isize,
             panes: Vec::new(),
             dividers: Vec::new(),
         };
@@ -112,11 +325,17 @@ impl UiaClient {
         snap
     }
 
-    /// Ensures the pane at `pane.rect` has real live keyboard focus (never trusts stale cached `has_focus`).
-    /// Returns `true` if focus was already on this pane (no wait needed), `false` if focus was just switched.
-    pub fn ensure_pane_focused(&self, wt_hwnd: HWND, pane: &PaneInfo, allow_click_fallback: bool) -> bool {
+    /// Returns `true` if focus was already on this pane, `false` if focus was just switched.
+    fn ensure_pane_focused(&self, wt_hwnd: HWND, pane: &PaneInfo, force_click: bool) -> bool {
         if wt_hwnd.0.is_null() {
             return true;
+        }
+
+        if force_click {
+            let cx = pane.rect.left + (rect_width(&pane.rect) / 4).clamp(6, 20);
+            let cy = pane.rect.top + (rect_height(&pane.rect) / 4).clamp(6, 20);
+            click_and_restore(cx, cy);
+            return false;
         }
 
         let mut already_focused = false;
@@ -158,9 +377,9 @@ impl UiaClient {
             return true;
         }
 
-        if !focus_requested && allow_click_fallback {
-            let cx = pane.rect.left + (rect_width(&pane.rect) / 4).clamp(4, 16);
-            let cy = pane.rect.top + (rect_height(&pane.rect) / 4).clamp(4, 16);
+        if !focus_requested {
+            let cx = pane.rect.left + (rect_width(&pane.rect) / 4).clamp(6, 20);
+            let cy = pane.rect.top + (rect_height(&pane.rect) / 4).clamp(6, 20);
             click_and_restore(cx, cy);
         }
 
@@ -197,6 +416,8 @@ fn build_dividers(snap: &mut TerminalSnapshot) {
                         start: ov_top,
                         end: ov_bot,
                         span_size: (b.rect.right - a.rect.left).max(100),
+                        min_bound: a.rect.left + 48,
+                        max_bound: b.rect.right - 48,
                         first_pane: a.clone(),
                         second_pane: b.clone(),
                         first_has_outer_neighbor: has_neighbor(panes, i, -1, 0),
@@ -217,6 +438,8 @@ fn build_dividers(snap: &mut TerminalSnapshot) {
                         start: ov_left,
                         end: ov_right,
                         span_size: (b.rect.bottom - a.rect.top).max(100),
+                        min_bound: a.rect.top + 48,
+                        max_bound: b.rect.bottom - 48,
                         first_pane: a.clone(),
                         second_pane: b.clone(),
                         first_has_outer_neighbor: has_neighbor(panes, i, 0, -1),

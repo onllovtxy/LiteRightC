@@ -11,7 +11,6 @@ mod win_util;
 use crate::controller::Controller;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -39,8 +38,6 @@ fn main() {
             return;
         }
 
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
         {
             let _ctrl = Controller::start();
             if _ctrl.is_some() {
@@ -52,7 +49,6 @@ fn main() {
             }
         }
 
-        CoUninitialize();
         let _ = CloseHandle(mutex);
     }
 }

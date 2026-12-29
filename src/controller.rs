@@ -1,7 +1,7 @@
 use crate::icons::QuickAction;
 use crate::menu_window::FloatingMenu;
 use crate::sash_window::SashOverlay;
-use crate::uia::{DividerInfo, PaneInfo, TerminalSnapshot, UiaClient};
+use crate::uia::{DividerInfo, PaneInfo, TerminalSnapshot, UiaReply, UiaRequest, UiaWorker};
 use crate::win_util::{
     VK_CLOSE_PANE, VK_PASTE, VK_RESIZE_DOWN, VK_RESIZE_LEFT, VK_RESIZE_RIGHT, VK_RESIZE_UP,
     VK_SPLIT_DOWN, VK_SPLIT_RIGHT, get_dpi_scale_at_point, is_own_window, is_shift_held,
@@ -34,6 +34,7 @@ const WM_APP_END_DRAG: u32 = WM_APP + 15;
 const WM_APP_REFRESH: u32 = WM_APP + 16;
 const WM_APP_DEBOUNCE_REFRESH: u32 = WM_APP + 17;
 const WM_APP_MENU_ACTION: u32 = WM_APP + 18;
+const WM_APP_UIA_REPLY: u32 = WM_APP + 19;
 
 const TIMER_SYNC: usize = 1;
 const TIMER_DEBOUNCE: usize = 2;
@@ -42,28 +43,30 @@ const TIMER_DELAYED_1: usize = 4;
 const TIMER_DELAYED_2: usize = 5;
 
 struct DragSession {
+    token: u64,
     divider: DividerInfo,
     wt_hwnd: HWND,
     active_pane: PaneInfo,
     alt_pane: PaneInfo,
-    tried_alt: bool,
+    focused: bool,
     tried_click_focus: bool,
-    last_div_pos: f64,
+    tried_alt: bool,
+    // Open-loop expected WT divider coordinate (updated mathematically with zero UIA blocking,
+    // periodically recalibrated asynchronously by the background UIA worker thread)
+    expected_div_pos: f64,
+    last_calibrated_pos: f64,
     step_px: f64,
     last_move_dir: i32,
-    stuck_dir: i32,
-    ready_at: Instant,
-    // Non-blocking pending resize tracking (so 4-pane ConPTY/XAML layouts have time to complete)
-    pending_send_at: Option<Instant>,
-    pending_pre_pos: f64,
-    pending_dir: i32,
+    sent_since_cal: i32,
+    last_send_at: Option<Instant>,
+    last_cal_req_at: Option<Instant>,
+    last_visual_center: i32,
 }
 
 pub struct Controller {
     msg_hwnd: HWND,
-    uia: UiaClient,
+    worker: UiaWorker,
     // Single pre-created reusable sash shown ONLY while hovering or dragging a divider
-    // (zero layered windows sitting over Windows Terminal during normal typing or splitting)
     sash: SashOverlay,
 
     mouse_hook: HHOOK,
@@ -83,6 +86,7 @@ pub struct Controller {
     pending_open_wt: HWND,
     pending_open_pt: POINT,
     pending_drag_divider_idx: usize,
+    drag_token_seq: u64,
 
     menu_target_wt: HWND,
     drag_session: Option<DragSession>,
@@ -105,8 +109,8 @@ fn with_ctrl<R>(f: impl FnOnce(&mut Controller) -> R) -> Option<R> {
 
 impl Controller {
     pub fn start() -> Option<Box<Self>> {
-        let uia = UiaClient::new()?;
         let msg_hwnd = create_message_window()?;
+        let worker = UiaWorker::spawn(msg_hwnd, WM_APP_UIA_REPLY)?;
 
         let msg_hwnd_copy = msg_hwnd;
         FloatingMenu::init(move |action| {
@@ -129,7 +133,7 @@ impl Controller {
 
         let mut ctrl = Box::new(Self {
             msg_hwnd,
-            uia,
+            worker,
             sash: SashOverlay::new(),
             mouse_hook: HHOOK::default(),
             key_hook: HHOOK::default(),
@@ -145,6 +149,7 @@ impl Controller {
             pending_open_wt: HWND::default(),
             pending_open_pt: POINT::default(),
             pending_drag_divider_idx: 0,
+            drag_token_seq: 0,
             menu_target_wt: HWND::default(),
             drag_session: None,
         });
@@ -154,9 +159,9 @@ impl Controller {
 
         ctrl.install_hooks();
         unsafe {
-            SetTimer(Some(ctrl.msg_hwnd), TIMER_SYNC, 1000, None);
+            SetTimer(Some(ctrl.msg_hwnd), TIMER_SYNC, 1200, None);
         }
-        ctrl.refresh_active_terminal();
+        ctrl.request_refresh_active_terminal();
 
         Some(ctrl)
     }
@@ -202,7 +207,7 @@ impl Controller {
             return None;
         }
 
-        if self.cached_snapshot.hwnd == root && !self.cached_snapshot.panes.is_empty() {
+        if self.cached_snapshot.hwnd() == root && !self.cached_snapshot.panes.is_empty() {
             for p in &self.cached_snapshot.panes {
                 if rect_contains(&p.rect, pt.x, pt.y) {
                     return Some(root);
@@ -255,7 +260,7 @@ impl Controller {
             return;
         }
         if let Some(d) = self.cached_snapshot.dividers.get(idx).cloned() {
-            let wt = self.cached_snapshot.hwnd;
+            let wt = self.cached_snapshot.hwnd();
             if !wt.0.is_null() {
                 self.sash.show_for_divider(wt, d, false);
             }
@@ -267,7 +272,7 @@ impl Controller {
         self.sash.hide();
     }
 
-    fn open_menu_at(&mut self, wt_hwnd: HWND, pt: POINT) {
+    fn request_open_menu_at(&mut self, wt_hwnd: HWND, pt: POINT) {
         if wt_hwnd.0.is_null() {
             return;
         }
@@ -279,26 +284,11 @@ impl Controller {
             }
         }
 
-        let snap = self.uia.inspect(wt_hwnd);
-        let clicked = snap
-            .panes
-            .iter()
-            .find(|p| rect_contains(&p.rect, pt.x, pt.y))
-            .cloned();
-
-        self.cached_snapshot = snap;
-        self.active_wt_hwnd = wt_hwnd;
-
-        let Some(clicked_pane) = clicked else {
-            FloatingMenu::hide();
-            return;
-        };
-
-        self.menu_target_wt = wt_hwnd;
-        // Focus the clicked pane once now; our WS_EX_NOACTIVATE menu never steals focus from it
-        self.uia.ensure_pane_focused(wt_hwnd, &clicked_pane, true);
-
-        FloatingMenu::show_at(pt.x, pt.y);
+        // Delegate UIA inspect + focus to background worker so UI/hook thread never stalls
+        self.worker.send(UiaRequest::PrepareMenu {
+            wt_hwnd: wt_hwnd.0 as isize,
+            pt,
+        });
     }
 
     fn handle_menu_action(&mut self, action: QuickAction) {
@@ -336,25 +326,15 @@ impl Controller {
     }
 
     fn begin_drag_session(&mut self, div_idx: usize) {
-        let wt_hwnd = self.cached_snapshot.hwnd;
+        let Some(divider) = self.cached_snapshot.dividers.get(div_idx).cloned() else {
+            self.is_dragging_sash = false;
+            return;
+        };
+        let wt_hwnd = self.cached_snapshot.hwnd();
         if wt_hwnd.0.is_null() {
             self.is_dragging_sash = false;
             return;
         }
-
-        // Grab a fresh UIA snapshot so pane rects & divider geometry are 100% up-to-date
-        let prev_div = self.cached_snapshot.dividers.get(div_idx).cloned();
-        let fresh = self.uia.inspect(wt_hwnd);
-        let divider = match prev_div {
-            Some(ref pd) => find_matching_divider(&fresh, pd, pd.center).or_else(|| fresh.dividers.get(div_idx).cloned()),
-            None => fresh.dividers.get(div_idx).cloned(),
-        };
-        self.cached_snapshot = fresh;
-
-        let Some(divider) = divider else {
-            self.is_dragging_sash = false;
-            return;
-        };
 
         FloatingMenu::hide();
 
@@ -366,7 +346,7 @@ impl Controller {
             (divider.first_pane.clone(), divider.second_pane.clone())
         };
 
-        let last_div_pos = divider.center as f64;
+        let start_center = divider.center;
         let step_px = (divider.span_size as f64 * 0.05).max(18.0);
 
         self.sash.show_for_divider(wt_hwnd, divider.clone(), true);
@@ -376,32 +356,40 @@ impl Controller {
                 let _ = SetForegroundWindow(wt_hwnd);
             }
         }
-        let was_focused = self.uia.ensure_pane_focused(wt_hwnd, &active_pane, true);
-        let ready_at = if was_focused {
-            Instant::now()
-        } else {
-            Instant::now() + Duration::from_millis(35)
-        };
+
+        self.drag_token_seq = self.drag_token_seq.wrapping_add(1);
+        let token = self.drag_token_seq;
+
+        // Focus target pane asynchronously on the UIA worker thread (zero mouse stutter!)
+        self.worker.send(UiaRequest::FocusForDrag {
+            wt_hwnd: wt_hwnd.0 as isize,
+            pane: active_pane.clone(),
+            token,
+            force_click: false,
+        });
 
         self.drag_session = Some(DragSession {
+            token,
             divider,
             wt_hwnd,
             active_pane,
             alt_pane,
-            tried_alt: false,
+            focused: false,
             tried_click_focus: false,
-            last_div_pos,
+            tried_alt: false,
+            expected_div_pos: start_center as f64,
+            last_calibrated_pos: start_center as f64,
             step_px,
             last_move_dir: 0,
-            stuck_dir: 0,
-            ready_at,
-            pending_send_at: None,
-            pending_pre_pos: last_div_pos,
-            pending_dir: 0,
+            sent_since_cal: 0,
+            last_send_at: None,
+            last_cal_req_at: None,
+            last_visual_center: start_center,
         });
 
+        // 16ms (~60fps) lightweight timer — ZERO UIA COM calls on this thread!
         unsafe {
-            SetTimer(Some(self.msg_hwnd), TIMER_DRAG, 20, None);
+            SetTimer(Some(self.msg_hwnd), TIMER_DRAG, 16, None);
         }
     }
 
@@ -413,9 +401,6 @@ impl Controller {
             return;
         }
 
-        // Note: Do NOT check GetAsyncKeyState(VK_LBUTTON) here — because WH_MOUSE_LL swallowed
-        // WM_LBUTTONDOWN, Windows does not mark VK_LBUTTON down in the async key state table.
-        // Physical WM_LBUTTONUP in WH_MOUSE_LL (and Esc / focus loss) terminates the drag cleanly.
         let fg = unsafe { GetForegroundWindow() };
         if let Some(ref s) = self.drag_session {
             if fg != s.wt_hwnd && !is_own_window(fg) {
@@ -424,144 +409,103 @@ impl Controller {
             }
         }
 
-        let now = Instant::now();
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
 
-        // Phase 1: If a resize keystroke is currently in flight, poll UIA asynchronously until WT applies it
-        let pending_info = self.drag_session.as_ref().and_then(|s| {
-            s.pending_send_at.map(|sent| {
-                (
-                    s.wt_hwnd,
-                    s.divider.clone(),
-                    s.pending_pre_pos,
-                    s.pending_dir,
-                    sent,
-                )
-            })
-        });
+        let now = Instant::now();
+        let mut visual_to_move: Option<i32> = None;
+        let mut cal_request: Option<(isize, u64)> = None;
 
-        if let Some((wt_hwnd, prev_div, pre_pos, pending_dir, sent_at)) = pending_info {
-            let updated = self.uia.inspect(wt_hwnd);
-            if let Some(matched) =
-                find_matching_divider(&updated, &prev_div, pre_pos.round() as i32)
-            {
-                let moved = (matched.center as f64 - pre_pos).abs();
-                if moved >= 2.0 {
-                    if let Some(sess) = self.drag_session.as_mut() {
-                        if (10.0..=220.0).contains(&moved) {
-                            sess.step_px = sess.step_px * 0.4 + moved * 0.6;
+        if let Some(sess) = self.drag_session.as_mut() {
+            let raw_coord = if sess.divider.is_vertical { pt.x } else { pt.y };
+            let clamped = raw_coord.clamp(sess.divider.min_bound, sess.divider.max_bound);
+
+            // 1. Move the blue guide bar smoothly 1:1 with the cursor at 60fps (instant visual feedback!)
+            if clamped != sess.last_visual_center {
+                sess.last_visual_center = clamped;
+                visual_to_move = Some(clamped);
+            }
+
+            // 2. Dispatch resize steps purely via math (zero blocking UIA!) once focus is ready
+            if sess.focused {
+                let can_send = sess
+                    .last_send_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(55))
+                    .unwrap_or(true);
+
+                if can_send {
+                    let delta = clamped as f64 - sess.expected_div_pos;
+                    let dir = if delta > 0.0 {
+                        1
+                    } else if delta < 0.0 {
+                        -1
+                    } else {
+                        0
+                    };
+
+                    if dir != 0 {
+                        let ratio = if sess.last_move_dir != 0 && dir != sess.last_move_dir {
+                            0.68
+                        } else {
+                            0.40
+                        };
+                        let threshold = (sess.step_px * ratio).max(10.0);
+                        if delta.abs() >= threshold {
+                            let vk = if sess.divider.is_vertical {
+                                if dir > 0 {
+                                    VK_RESIZE_RIGHT
+                                } else {
+                                    VK_RESIZE_LEFT
+                                }
+                            } else if dir > 0 {
+                                VK_RESIZE_DOWN
+                            } else {
+                                VK_RESIZE_UP
+                            };
+
+                            send_virtual_key(vk);
+                            sess.expected_div_pos = (sess.expected_div_pos
+                                + dir as f64 * sess.step_px)
+                                .clamp(
+                                    sess.divider.min_bound as f64,
+                                    sess.divider.max_bound as f64,
+                                );
+                            sess.last_move_dir = dir;
+                            sess.sent_since_cal += 1;
+                            sess.last_send_at = Some(now);
                         }
-                        sess.last_div_pos = matched.center as f64;
-                        sess.last_move_dir = pending_dir;
-                        sess.divider = matched.clone();
-                        sess.pending_send_at = None;
-                        sess.stuck_dir = 0;
                     }
-                    self.sash.move_to_center(matched.center);
-                    self.cached_snapshot = updated;
-                    return;
+                }
+
+                // 3. Periodically ask background worker to recalibrate actual WT border (non-blocking)
+                if sess.sent_since_cal > 0 {
+                    let cal_due = sess
+                        .last_cal_req_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(180))
+                        .unwrap_or_else(|| {
+                            sess.last_send_at
+                                .map(|t| t.elapsed() >= Duration::from_millis(110))
+                                .unwrap_or(false)
+                        });
+                    if cal_due {
+                        sess.last_cal_req_at = Some(now);
+                        cal_request = Some((sess.wt_hwnd.0 as isize, sess.token));
+                    }
                 }
             }
+        }
 
-            // Give Windows Terminal up to 160ms to complete a multi-pane ConPTY/XAML resize
-            if sent_at.elapsed() < Duration::from_millis(160) {
-                return;
-            }
-
-            // Timed out without movement -> try stronger focus or alternate pane once before declaring limit
-            let recovery = self.drag_session.as_mut().map(|s| {
-                s.pending_send_at = None;
-                if !s.tried_click_focus {
-                    s.tried_click_focus = true;
-                    s.ready_at = now + Duration::from_millis(40);
-                    Some((s.active_pane.clone(), true))
-                } else if !s.tried_alt {
-                    s.tried_alt = true;
-                    std::mem::swap(&mut s.active_pane, &mut s.alt_pane);
-                    s.ready_at = now + Duration::from_millis(40);
-                    Some((s.active_pane.clone(), false))
-                } else {
-                    s.stuck_dir = pending_dir;
-                    None
-                }
+        if let Some(center) = visual_to_move {
+            self.sash.move_to_center(center);
+        }
+        if let Some((wt_raw, token)) = cal_request {
+            self.worker.send(UiaRequest::CalibrateDrag {
+                wt_hwnd: wt_raw,
+                token,
             });
-
-            if let Some(Some((pane, force_click))) = recovery {
-                if force_click {
-                    let cx = pane.rect.left + ((pane.rect.right - pane.rect.left) / 4).clamp(6, 20);
-                    let cy = pane.rect.top + ((pane.rect.bottom - pane.rect.top) / 4).clamp(6, 20);
-                    crate::win_util::click_and_restore(cx, cy);
-                } else {
-                    self.uia.ensure_pane_focused(wt_hwnd, &pane, true);
-                }
-            }
-            return;
         }
-
-        // Phase 2: Ready to check cursor delta and dispatch next resize step
-        let Some(sess) = self.drag_session.as_mut() else {
-            return;
-        };
-
-        if now < sess.ready_at {
-            return;
-        }
-
-        let cursor_coord = if sess.divider.is_vertical {
-            pt.x as f64
-        } else {
-            pt.y as f64
-        };
-        let delta = cursor_coord - sess.last_div_pos;
-        let dir = if delta > 0.0 {
-            1
-        } else if delta < 0.0 {
-            -1
-        } else {
-            0
-        };
-        if dir == 0 {
-            return;
-        }
-
-        if sess.stuck_dir != 0 {
-            if dir == sess.stuck_dir {
-                return;
-            }
-            sess.stuck_dir = 0;
-        }
-
-        // Hysteresis threshold: responsive (~36%) in current drag direction, anti-oscillation (~68%) to reverse
-        let ratio = if sess.last_move_dir != 0 && dir != sess.last_move_dir {
-            0.68
-        } else {
-            0.36
-        };
-        let threshold = (sess.step_px * ratio).max(10.0);
-        if delta.abs() < threshold {
-            return;
-        }
-
-        let vk = if sess.divider.is_vertical {
-            if dir > 0 {
-                VK_RESIZE_RIGHT
-            } else {
-                VK_RESIZE_LEFT
-            }
-        } else if dir > 0 {
-            VK_RESIZE_DOWN
-        } else {
-            VK_RESIZE_UP
-        };
-
-        sess.pending_send_at = Some(now);
-        sess.pending_pre_pos = sess.last_div_pos;
-        sess.pending_dir = dir;
-
-        send_virtual_key(vk);
     }
 
     fn end_drag_session(&mut self) {
@@ -576,14 +520,13 @@ impl Controller {
     }
 
     fn schedule_delayed_refreshes(&self) {
-        // Wait for Windows Terminal to finish layout updates before refreshing cache
         unsafe {
-            SetTimer(Some(self.msg_hwnd), TIMER_DELAYED_1, 180, None);
-            SetTimer(Some(self.msg_hwnd), TIMER_DELAYED_2, 480, None);
+            SetTimer(Some(self.msg_hwnd), TIMER_DELAYED_1, 140, None);
+            SetTimer(Some(self.msg_hwnd), TIMER_DELAYED_2, 420, None);
         }
     }
 
-    fn refresh_active_terminal(&mut self) {
+    fn request_refresh_active_terminal(&mut self) {
         if self.is_dragging_sash {
             return;
         }
@@ -600,13 +543,107 @@ impl Controller {
         }
 
         self.active_wt_hwnd = fg;
-        self.cached_snapshot = self.uia.inspect(fg);
+        self.worker.send(UiaRequest::Refresh {
+            wt_hwnd: fg.0 as isize,
+        });
+    }
 
-        if self.cached_snapshot.dividers.is_empty() {
-            self.hide_sash();
-        } else if let Some(idx) = self.hovered_divider_idx {
-            if idx >= self.cached_snapshot.dividers.len() {
-                self.hide_sash();
+    fn handle_uia_replies(&mut self) {
+        for reply in self.worker.drain_replies() {
+            match reply {
+                UiaReply::Refreshed(snap) => {
+                    if self.is_dragging_sash {
+                        continue;
+                    }
+                    if snap.hwnd() == self.active_wt_hwnd {
+                        self.cached_snapshot = snap;
+                        if self.cached_snapshot.dividers.is_empty() {
+                            self.hide_sash();
+                        } else if let Some(idx) = self.hovered_divider_idx {
+                            if idx >= self.cached_snapshot.dividers.len() {
+                                self.hide_sash();
+                            }
+                        }
+                    }
+                }
+                UiaReply::MenuReady { snap, pt, has_pane } => {
+                    let wt = snap.hwnd();
+                    self.cached_snapshot = snap;
+                    self.active_wt_hwnd = wt;
+                    if has_pane {
+                        self.menu_target_wt = wt;
+                        FloatingMenu::show_at(pt.x, pt.y);
+                    } else {
+                        FloatingMenu::hide();
+                    }
+                }
+                UiaReply::DragFocused { token } => {
+                    if let Some(sess) = self.drag_session.as_mut() {
+                        if sess.token == token {
+                            sess.focused = true;
+                        }
+                    }
+                }
+                UiaReply::DragCalibrated { token, snap } => {
+                    let mut recovery: Option<(isize, PaneInfo, u64, bool)> = None;
+                    if let Some(sess) = self.drag_session.as_mut() {
+                        if sess.token == token {
+                            if let Some(matched) = find_matching_divider(
+                                &snap,
+                                &sess.divider,
+                                sess.last_calibrated_pos.round() as i32,
+                            ) {
+                                let moved =
+                                    (matched.center as f64 - sess.last_calibrated_pos).abs();
+                                if moved >= 2.0 {
+                                    if sess.sent_since_cal > 0 {
+                                        let per_step = moved / sess.sent_since_cal as f64;
+                                        if (12.0..=220.0).contains(&per_step) {
+                                            sess.step_px = sess.step_px * 0.5 + per_step * 0.5;
+                                        }
+                                    }
+                                    sess.last_calibrated_pos = matched.center as f64;
+                                    sess.expected_div_pos = matched.center as f64;
+                                    sess.sent_since_cal = 0;
+                                    sess.divider = matched;
+                                } else if sess.sent_since_cal >= 1 {
+                                    // Didn't move at all -> try stronger focus or alternate pane once
+                                    sess.sent_since_cal = 0;
+                                    sess.expected_div_pos = sess.last_calibrated_pos;
+                                    if !sess.tried_click_focus {
+                                        sess.tried_click_focus = true;
+                                        sess.focused = false;
+                                        recovery = Some((
+                                            sess.wt_hwnd.0 as isize,
+                                            sess.active_pane.clone(),
+                                            sess.token,
+                                            true,
+                                        ));
+                                    } else if !sess.tried_alt {
+                                        sess.tried_alt = true;
+                                        sess.focused = false;
+                                        std::mem::swap(&mut sess.active_pane, &mut sess.alt_pane);
+                                        recovery = Some((
+                                            sess.wt_hwnd.0 as isize,
+                                            sess.active_pane.clone(),
+                                            sess.token,
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+                            self.cached_snapshot = snap;
+                        }
+                    }
+                    if let Some((wt_raw, pane, tok, force_click)) = recovery {
+                        self.worker.send(UiaRequest::FocusForDrag {
+                            wt_hwnd: wt_raw,
+                            pane,
+                            token: tok,
+                            force_click,
+                        });
+                    }
+                }
             }
         }
     }
@@ -711,7 +748,7 @@ unsafe extern "system" fn msg_wnd_proc(
             with_ctrl(|c| {
                 let wt = c.pending_open_wt;
                 let pt = c.pending_open_pt;
-                c.open_menu_at(wt, pt);
+                c.request_open_menu_at(wt, pt);
             });
             return LRESULT(0);
         }
@@ -739,12 +776,12 @@ unsafe extern "system" fn msg_wnd_proc(
             return LRESULT(0);
         }
         WM_APP_REFRESH => {
-            with_ctrl(|c| c.refresh_active_terminal());
+            with_ctrl(|c| c.request_refresh_active_terminal());
             return LRESULT(0);
         }
         WM_APP_DEBOUNCE_REFRESH => {
             unsafe {
-                SetTimer(Some(hwnd), TIMER_DEBOUNCE, 100, None);
+                SetTimer(Some(hwnd), TIMER_DEBOUNCE, 120, None);
             }
             return LRESULT(0);
         }
@@ -760,16 +797,20 @@ unsafe extern "system" fn msg_wnd_proc(
             with_ctrl(|c| c.handle_menu_action(action));
             return LRESULT(0);
         }
+        WM_APP_UIA_REPLY => {
+            with_ctrl(|c| c.handle_uia_replies());
+            return LRESULT(0);
+        }
         WM_TIMER => {
             match wparam.0 {
                 TIMER_SYNC => {
-                    with_ctrl(|c| c.refresh_active_terminal());
+                    with_ctrl(|c| c.request_refresh_active_terminal());
                 }
                 TIMER_DEBOUNCE => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE);
                     }
-                    with_ctrl(|c| c.refresh_active_terminal());
+                    with_ctrl(|c| c.request_refresh_active_terminal());
                 }
                 TIMER_DRAG => {
                     with_ctrl(|c| c.on_drag_tick());
@@ -778,7 +819,7 @@ unsafe extern "system" fn msg_wnd_proc(
                     unsafe {
                         let _ = KillTimer(Some(hwnd), wparam.0);
                     }
-                    with_ctrl(|c| c.refresh_active_terminal());
+                    with_ctrl(|c| c.request_refresh_active_terminal());
                 }
                 _ => {}
             }
